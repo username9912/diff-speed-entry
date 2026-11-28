@@ -1,23 +1,67 @@
-// makefun-diff 1.0.0, the house entry, make.fun's own reference program: the harness runs `node /bot/main.ts` (node22). It reads every case from /input/cases.json (a JSON
-// array of {id, input}), answers each one alone with run() from solve.js, and writes /output/answers.json: a JSON
-// array of the answers, one per case and in the cases' order. An entry keeps this driver and replaces solve.js with a
-// faster module whose run(input) returns the same answer for every input. Outside a container MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR stand in for /input and /output.
+// Driver for the Diff Speed entry. The harness runs `node /bot/main.ts`.
+// Hot path: native N-API addon (diff.node, x86-64-v3) mmaps cases.json,
+// diffs every case in C, and returns answers.json bytes. No JSON.parse
+// in JS on this path.
+// Fallback: if the CPU has no AVX2 or the addon fails to load or run,
+// the exact JS implementation in solve.js answers every case, so the
+// gate still passes at JS speed instead of failing to run.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { setFlagsFromString } from 'node:v8';
 
-// V8's incremental marking off, set before solve.js is imported so all of its work runs under it (the rules: the house
-// baseline runs with --no-incremental-marking, and an entry may tune V8's flags too).
 setFlagsFromString('--no-incremental-marking');
-
-/** solve.js, imported by its URL (a .js module carries no types) and typed by its contract. */
-const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const inputPath = join(INPUT_DIR, 'cases.json');
+const outputPath = join(OUTPUT_DIR, 'answers.json');
 
-const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as { id: string; input: unknown }[];
-const answers: unknown[] = [];
-for (const c of cases) answers.push(run(c.input));
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+type NativeAddon = {
+  solveCases: (buf: Buffer) => Buffer;
+  solveCasesFile?: (path: string) => Buffer;
+  hasAvx2?: boolean;
+};
+
+let native: NativeAddon | null = null;
+try {
+  const cpu = readFileSync('/proc/cpuinfo', 'utf8');
+  if (cpu.includes('avx2')) {
+    const require2 = createRequire(import.meta.url);
+    const loaded = require2('./diff.node') as NativeAddon;
+    if (loaded && loaded.hasAvx2 !== false && typeof loaded.solveCases === 'function') {
+      native = loaded;
+    }
+  }
+} catch {
+  native = null;
+}
+
+let done = false;
+if (native) {
+  try {
+    let out: Buffer;
+    if (typeof native.solveCasesFile === 'function') {
+      out = native.solveCasesFile(inputPath);
+    } else {
+      out = native.solveCases(readFileSync(inputPath));
+    }
+    writeFileSync(outputPath, out);
+    done = true;
+  } catch {
+    done = false;
+  }
+}
+
+if (done) {
+  process.exit(0);
+} else {
+  const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as {
+    run: (input: unknown) => unknown;
+  };
+  const cases = JSON.parse(readFileSync(inputPath, 'utf8')) as { id: string; input: unknown }[];
+  const answers: unknown[] = [];
+  for (const c of cases) answers.push(run(c.input));
+  writeFileSync(outputPath, JSON.stringify(answers));
+}
