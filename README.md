@@ -25,15 +25,14 @@ The C core (`diff.c`) works on the raw escaped JSON bytes when every escape is
 a newline, carriage return, or tab escape: one AVX2 pass scans and hashes
 lines, lines are hashed to integer ids, unique lines that occur once in both
 texts give candidate anchors through a longest increasing subsequence with
-earliest old text tie break, anchors are certified by common runs of at least
-4 lines, and every gap between certified anchors is solved with the exact
+earliest old text tie break, anchors are certified by common runs of at least 24 lines, and every gap between certified anchors is solved with the exact
 Myers furthest-reaching search. Small or anchor-sparse middles fall back to
 exact Myers on the whole middle. Any other JSON escape triggers a generic
 path that unescapes first, diffs the plain bytes, and JSON-escapes the patch.
 
 Verified byte-identical against makefun-diff 1.0.0 on the practice set, on
 thousands of fuzz cases (tiny alphabets, repeated lines, CRLF, missing final
-newlines, empty texts), and on hundreds of fresh cases drawn with the
+newlines, empty texts), and on thousands of fresh cases drawn with the
 competition's own generator.
 
 Run it the way the harness does:

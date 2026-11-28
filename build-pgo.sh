@@ -4,7 +4,7 @@
 # Run from this folder. Requires node and the kit practice cases.
 set -e
 cd "$(dirname "$0")"
-CERT="${CERT_MIN_RUN:-4}"
+CERT="${CERT_MIN_RUN:-24}"
 FLAGS="-O3 -march=x86-64-v3 -flto -fno-plt -fvisibility=hidden -fno-semantic-interposition -fPIC -shared -I/usr/include/node -DCERT_MIN_RUN=$CERT"
 rm -rf /tmp/diff-pgo-profile
 mkdir -p /tmp/diff-pgo-profile

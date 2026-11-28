@@ -10,7 +10,7 @@
  * certified for the LIS split. JS opt used back>=1 and fwd>=1 (run >= 3).
  * Default here is stricter; override at build time with -DCERT_MIN_RUN=n. */
 #ifndef CERT_MIN_RUN
-#define CERT_MIN_RUN 4
+#define CERT_MIN_RUN 24
 #endif
 
 #define KIND_KEEP 0
@@ -90,7 +90,6 @@ static inline __attribute__((always_inline)) int lines_push(Lines *ls, const cha
   }
   ls->v[ls->len].ptr = ptr;
   ls->v[ls->len].len = len;
-  ls->v[ls->len].id = -1;
   ls->v[ls->len].hash = hash_line(ptr, len);
   ls->len++;
   return 0;
@@ -210,28 +209,17 @@ static inline __attribute__((always_inline)) uint64_t hash_line(const char *p, u
     h ^= (v1 * 0xBF58476D1CE4E5B9ULL) ^ (v2 * 0x94D049BB133111EBULL) ^
          (v3 * 0x2545F4914F6CDD1DULL) ^ (v4 * 0x9E3779B97F4A7C15ULL);
   } else {
-    uint64_t a1 = 0xBF58476D1CE4E5B9ULL, a2 = 0x94D049BB133111EBULL;
-    uint32_t i = 0;
-    while (i + 16 <= len) {
-      uint64_t v1, v2;
-      memcpy(&v1, p + i, 8);
-      memcpy(&v2, p + i + 8, 8);
-      a1 = (a1 ^ v1) * 0xBF58476D1CE4E5B9ULL;
-      a2 = (a2 ^ v2) * 0x94D049BB133111EBULL;
-      i += 16;
-    }
-    if (i + 8 <= len) {
-      uint64_t v;
-      memcpy(&v, p + i, 8);
-      a1 = (a1 ^ v) * 0xBF58476D1CE4E5B9ULL;
-      i += 8;
-    }
-    if (i < len) {
-      uint64_t v;
-      memcpy(&v, p + len - 8, 8);
-      a2 = (a2 ^ v) * 0x94D049BB133111EBULL;
-    }
-    h ^= a1 ^ a2;
+    /* AVX2 fold of the first 32 bytes plus scalar last 16 bytes. Full
+     * coverage for len <= 48; for longer lines the middle range
+     * [32, len-16) is byte-verified in assign_ids (line_eq_mid). */
+    __m256i v = _mm256_loadu_si256((const __m256i *)p);
+    __m256i m = _mm256_mullo_epi32(v, _mm256_set1_epi32((int)0x9E3779B1u));
+    __m128i x = _mm_xor_si128(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+    uint64_t a = (uint64_t)_mm_cvtsi128_si64(x) ^ (uint64_t)_mm_extract_epi64(x, 1);
+    uint64_t v5, v6;
+    memcpy(&v5, p + len - 16, 8);
+    memcpy(&v6, p + len - 8, 8);
+    h ^= a ^ (v5 * 0xC2B2AE3D27D4EB4FULL) ^ (v6 * 0x165667B19E3779F9ULL);
   }
   h ^= h >> 29;
   h *= 0xBF58476D1CE4E5B9ULL;
@@ -256,23 +244,71 @@ static inline __attribute__((always_inline)) int line_eq(const char *a, const ch
   return 1;
 }
 
+/* Compare only [32, len-16), the range hash_line does not cover for
+ * len > 48. Caller guarantees len > 48 and sampled bytes match. */
+static inline __attribute__((always_inline)) int line_eq_mid(const char *a, const char *b, uint32_t len) {
+  uint32_t i = 32;
+  uint32_t e = len - 16;
+  while (i + 8 <= e) {
+    uint64_t va, vb;
+    memcpy(&va, a + i, 8);
+    memcpy(&vb, b + i, 8);
+    if (va != vb) return 0;
+    i += 8;
+  }
+  while (i < e) {
+    if (a[i] != b[i]) return 0;
+    i++;
+  }
+  return 1;
+}
+
 typedef struct {
-  uint64_t h; /* full line hash, 0 = empty */
+  uint32_t key; /* folded hash+len, 0 = empty; full identity via rep line */
   int32_t id;
-  int32_t len;
 } HEntry;
+
+static inline uint32_t hentry_key(uint64_t h, uint32_t len) {
+  uint32_t k = (uint32_t)(h ^ (h >> 32)) ^ (len * 0x9E3779B1u);
+  return k ? k : 0x9E3779B1u;
+}
 
 /* Assign an integer id to every distinct line of both texts.
  * Identity is full 64-bit hash + length (see hash_line). Positional hints
  * (same index in the other text, previous line) skip the table probe for
  * the common unchanged and repeated-run cases. */
-static int assign_ids(Lines *a, Lines *b, int *outIdCount) {
+static int assign_ids(Lines *a, Lines *b, int32_t *idA, int32_t *idB, int *outIdCount) {
   int total = a->len + b->len;
+  /* Reusable table across cases: only slots used by this call are reset
+   * afterwards, avoiding a full calloc per case. */
+  static HEntry *table = NULL;
+  static size_t tableCap = 0;
+  static int32_t *idRep = NULL;
+  static int idRepCap = 0;
+  static int32_t *usedSlots = NULL;
+  static int usedCap = 0;
   size_t tsize = 1024;
-  while (tsize < (size_t)(total > 0 ? total : 1)) tsize *= 2;
-  HEntry *table = (HEntry *)calloc(tsize, sizeof(HEntry));
-  int32_t *idRep = (int32_t *)malloc(sizeof(int32_t) * (size_t)(total > 0 ? total : 1));
-  if (!table || !idRep) { free(table); free(idRep); return -1; }
+  while (tsize < (size_t)(total > 0 ? total * 2 : 2)) tsize *= 2;
+  if (tableCap < tsize) {
+    HEntry *nt = (HEntry *)calloc(tsize, sizeof(HEntry));
+    if (!nt) return -1;
+    free(table);
+    table = nt;
+    tableCap = tsize;
+  }
+  if (idRepCap < total) {
+    int32_t *nr = (int32_t *)realloc(idRep, sizeof(int32_t) * (size_t)(total > 0 ? total : 1));
+    if (!nr) return -1;
+    idRep = nr;
+    idRepCap = total;
+  }
+  if (usedCap < total) {
+    int32_t *nu = (int32_t *)realloc(usedSlots, sizeof(int32_t) * (size_t)(total > 0 ? total : 1));
+    if (!nu) return -1;
+    usedSlots = nu;
+    usedCap = total;
+  }
+  int nUsed = 0;
   size_t mask = tsize - 1;
   int nextId = 0;
   int hintOff = 0;
@@ -280,14 +316,15 @@ static int assign_ids(Lines *a, Lines *b, int *outIdCount) {
     Lines *ls = side == 0 ? a : b;
     for (int i = 0; i < ls->len; i++) {
       Line *ln = &ls->v[i];
-      if (i + 1 < ls->len) {
-        size_t nidx = (size_t)ls->v[i + 1].hash & mask;
+      if (i + 4 < ls->len) {
+        size_t nidx = (size_t)ls->v[i + 4].hash & mask;
         __builtin_prefetch(&table[nidx], 0, 0);
       }
       if (i > 0) {
         Line *prev = &ls->v[i - 1];
-        if (prev->len == ln->len && prev->hash == ln->hash) {
-          ln->id = prev->id;
+        if (prev->len == ln->len && prev->hash == ln->hash &&
+            (ln->len <= 48 || line_eq_mid(prev->ptr, ln->ptr, ln->len))) {
+          (side == 0 ? idA : idB)[i] = (side == 0 ? idA : idB)[i - 1];
           continue;
         }
       }
@@ -295,39 +332,42 @@ static int assign_ids(Lines *a, Lines *b, int *outIdCount) {
         int candIdx = i + hintOff;
         if (candIdx >= 0 && candIdx < a->len) {
           Line *cand = &a->v[candIdx];
-          if (cand->len == ln->len && cand->hash == ln->hash) {
-            ln->id = cand->id;
+          if (cand->len == ln->len && cand->hash == ln->hash &&
+              (ln->len <= 48 || line_eq_mid(cand->ptr, ln->ptr, ln->len))) {
+            idB[i] = idA[candIdx];
             continue;
           }
         }
       }
       uint64_t h = ln->hash;
+      uint32_t key = hentry_key(h, ln->len);
       size_t idx = (size_t)h & mask;
       for (;;) {
         HEntry *e = &table[idx];
-        if (e->h == 0) {
-          e->h = h;
-          e->len = (int32_t)ln->len;
+        if (e->key == 0) {
+          e->key = key;
           e->id = nextId;
+          usedSlots[nUsed++] = (int32_t)idx;
           idRep[nextId] = side == 0 ? i : a->len + i;
-          ln->id = nextId;
+          (side == 0 ? idA : idB)[i] = nextId;
           nextId++;
           break;
         }
-        if (e->h == h && e->len == (int32_t)ln->len) {
-          ln->id = e->id;
-          if (side == 1) {
-            int32_t repIdx = idRep[e->id];
-            if (repIdx < a->len) hintOff = repIdx - i;
+        if (e->key == key) {
+          int32_t repIdx = idRep[e->id];
+          const Line *rep = repIdx < a->len ? &a->v[repIdx] : &b->v[repIdx - a->len];
+          if (rep->hash == h && rep->len == ln->len &&
+              (ln->len <= 48 || line_eq_mid(rep->ptr, ln->ptr, ln->len))) {
+            (side == 0 ? idA : idB)[i] = e->id;
+            if (side == 1 && repIdx < a->len) hintOff = repIdx - i;
+            break;
           }
-          break;
         }
         idx = (idx + 1) & mask;
       }
     }
   }
-  free(table);
-  free(idRep);
+  for (int u = 0; u < nUsed; u++) table[usedSlots[u]].key = 0;
   *outIdCount = nextId;
   return 0;
 }
@@ -382,6 +422,7 @@ typedef struct {
   int32_t *anchorsB; int anchorsBCap;
   int32_t *fA; int fACap;
   int32_t *fB; int fBCap;
+  int32_t *runEndA; int runEndACap;
   int32_t *idA; int idACap;
   int32_t *idB; int idBCap;
 } Scratch;
@@ -401,7 +442,7 @@ static void scratch_free(Scratch *sc) {
   free(sc->V); free(sc->traceBuf); free(sc->traceOff); free(sc->rev);
   free(sc->cntA); free(sc->cntB); free(sc->posB); free(sc->seqA); free(sc->seqB);
   free(sc->lenFrom); free(sc->best); free(sc->anchorsA); free(sc->anchorsB);
-  free(sc->fA); free(sc->fB); free(sc->idA); free(sc->idB);
+  free(sc->fA); free(sc->fB); free(sc->runEndA); free(sc->idA); free(sc->idB);
   memset(sc, 0, sizeof(*sc));
 }
 
@@ -426,7 +467,7 @@ static int edit_runs_exact(const int32_t *A, int a0, int a1, const int32_t *B, i
     sc->Vcap = 2 * maxD + 3;
   }
   int32_t *V = sc->V;
-  for (int i = 0; i < 2 * maxD + 3; i++) V[i] = -1;
+  memset(V, -1, sizeof(int32_t) * (size_t)(2 * maxD + 3));
   if (sc->traceOffCap < maxD + 2) {
     int *no = (int *)realloc(sc->traceOff, sizeof(int) * (size_t)(maxD + 2));
     if (!no) return -1;
@@ -544,7 +585,7 @@ done:
 }
 
 
-/* Small-gap exact Myers on stack arrays (N+M <= 32). Identical search and
+/* Small-gap exact Myers on stack arrays (N+M <= 48). Identical search and
  * backtrack logic to edit_runs_exact, without heap trace or realloc checks. */
 static int edit_runs_small(const int32_t *A, int a0, int a1, const int32_t *B, int b0, int b1, Runs *out) {
   int N = a1 - a0;
@@ -554,9 +595,9 @@ static int edit_runs_small(const int32_t *A, int a0, int a1, const int32_t *B, i
   if (M == 0) return runs_push(out, KIND_DELETE, N);
   int maxD = N + M;
   int offset = maxD + 1;
-  int32_t V[67];
-  int32_t trace[33 * 67];
-  for (int i = 0; i < 2 * maxD + 3; i++) V[i] = -1;
+  int32_t V[99];
+  int32_t trace[49 * 99];
+  memset(V, -1, sizeof(int32_t) * (size_t)(2 * maxD + 3));
   int foundD = -1;
   {
     int x = 0, y = 0;
@@ -581,7 +622,7 @@ static int edit_runs_small(const int32_t *A, int a0, int a1, const int32_t *B, i
           V[idx] = px;
           if (px == N && py == M) { foundD = d; break; }
         }
-        if (foundD < 0) memcpy(trace + (size_t)d * 67, V + offset - d, sizeof(int32_t) * (size_t)(2 * d + 1));
+        if (foundD < 0) memcpy(trace + (size_t)d * 99, V + offset - d, sizeof(int32_t) * (size_t)(2 * d + 1));
       }
     }
   }
@@ -592,7 +633,7 @@ static int edit_runs_small(const int32_t *A, int a0, int a1, const int32_t *B, i
 #define PUSH_REV_S(kind_, count_) do { int32_t c_ = (count_); if (c_ != 0) { if (revLen >= 2 && rev[revLen - 2] == (kind_)) rev[revLen - 1] += c_; else { rev[revLen++] = (kind_); rev[revLen++] = c_; } } } while (0)
   for (int d = foundD; d > 0; d--) {
     int k = cx - cy;
-    const int32_t *prev = trace + (size_t)(d - 1) * 67;
+    const int32_t *prev = trace + (size_t)(d - 1) * 99;
     int pi = k + (d - 1);
     int32_t fromDel = (k - 1 >= -(d - 1)) ? prev[pi - 1] : -1;
     int32_t fromIns = (k + 1 <= d - 1) ? prev[pi + 1] : -1;
@@ -627,7 +668,7 @@ static int append_gap_runs(Runs *out, const int32_t *A, int a0, int a1, const in
   while (pa < a1 && pb < b1 && A[pa] == B[pb]) { pa++; pb++; }
   if (runs_push(out, KIND_KEEP, pa - a0) != 0) return -1;
   if (pa < a1 || pb < b1) {
-    if ((a1 - pa) + (b1 - pb) <= 32) return edit_runs_small(A, pa, a1, B, pb, b1, out);
+    if ((a1 - pa) + (b1 - pb) <= 48) return edit_runs_small(A, pa, a1, B, pb, b1, out);
     return edit_runs_exact(A, pa, a1, B, pb, b1, out, sc);
   }
   return 0;
@@ -721,68 +762,79 @@ static int edit_runs_middle(const int32_t *A, int a0, int a1, const int32_t *B, 
       rc = edit_runs_exact(A, a0, a1, B, b0, b1, out, sc);
       goto done;
     }
-    if (scratch_ensure_i32(&sc->anchorsA, &sc->anchorsACap, lisLen) != 0) goto done;
-    if (scratch_ensure_i32(&sc->anchorsB, &sc->anchorsBCap, lisLen) != 0) goto done;
-    int32_t *anchorsA = sc->anchorsA;
-    int32_t *anchorsB = sc->anchorsB;
-    if (!anchorsA || !anchorsB) { goto done; }
-    int need = lisLen, lastB = -1, ai = 0;
-    for (int i = 0; i < n && need > 0; i++) {
-      if (seqB[i] > lastB && lenFrom[i] == need) {
-        anchorsA[ai] = seqA[i];
-        anchorsB[ai] = seqB[i];
-        ai++;
-        lastB = seqB[i];
-        need--;
-      }
-    }
-
-    /* Certified filter by anchor grouping: consecutive LIS anchors whose
-     * in-between segments match exactly form one common run. Anchors in a
-     * run of at least CERT_MIN_RUN lines are certified; isolated anchors
-     * are dropped and decided by exact Myers inside the larger gap. Total
-     * segment comparison work is O(N). */
+    /* Reconstruction fused with certification: pick LIS anchors in
+     * order (earliest A first); consecutive picked anchors whose
+     * in-between segments match exactly form one common run. Runs of at
+     * least CERT_MIN_RUN lines are certified and recorded as spans in
+     * fA/fB/runEndA; isolated anchors are dropped and decided by exact
+     * Myers inside the larger gap. Segment comparison work is O(N). */
     if (scratch_ensure_i32(&sc->fA, &sc->fACap, lisLen) != 0) goto done;
     if (scratch_ensure_i32(&sc->fB, &sc->fBCap, lisLen) != 0) goto done;
+    if (scratch_ensure_i32(&sc->runEndA, &sc->runEndACap, lisLen) != 0) goto done;
     int32_t *fA = sc->fA;
     int32_t *fB = sc->fB;
-    int nf = 0;
+    int32_t *runEndA = sc->runEndA;
+    int nf = 0;       /* certified anchors */
+    int nRuns = 0;    /* certified runs: fA/fB/runEndA hold run spans */
     {
-      int runStart = 0;
-      int runLines = 1;
-      for (int i = 1; i <= lisLen; i++) {
-        int sameRun = 0;
-        if (i < lisLen) {
-          int gapA = anchorsA[i] - anchorsA[i - 1] - 1;
-          int gapB = anchorsB[i] - anchorsB[i - 1] - 1;
-          if (gapA == gapB) {
-            sameRun = 1;
-            for (int t = 0; t < gapA; t++) {
-              if (A[anchorsA[i - 1] + 1 + t] != B[anchorsB[i - 1] + 1 + t]) { sameRun = 0; break; }
+      int need = lisLen, lastB = -1;
+      int runStartA = -1, runStartB = -1, runAnchors = 0, runLines = 0;
+      int prevA = -1, prevB = -1;
+      for (int i = 0; i < n && need > 0; i++) {
+        if (seqB[i] > lastB && lenFrom[i] == need) {
+          int curA = seqA[i], curB = seqB[i];
+          lastB = curB;
+          need--;
+          if (prevA < 0) {
+            runStartA = curA; runStartB = curB; runAnchors = 1; runLines = 1;
+          } else {
+            int gapA = curA - prevA - 1;
+            int gapB = curB - prevB - 1;
+            int sameRun = 0;
+            if (gapA == gapB) {
+              sameRun = 1;
+              for (int t = 0; t < gapA; t++) {
+                if (A[prevA + 1 + t] != B[prevB + 1 + t]) { sameRun = 0; break; }
+              }
             }
-            if (sameRun) runLines += gapA + 1;
+            if (sameRun) {
+              runLines += gapA + 1;
+              runAnchors++;
+            } else {
+              if (runLines >= CERT_MIN_RUN) {
+                nf += runAnchors;
+                fA[nRuns] = runStartA;
+                fB[nRuns] = runStartB;
+                runEndA[nRuns] = prevA;
+                nRuns++;
+              }
+              runStartA = curA; runStartB = curB; runAnchors = 1; runLines = 1;
+            }
           }
+          prevA = curA; prevB = curB;
         }
-        if (!sameRun) {
-          if (runLines >= CERT_MIN_RUN) {
-            for (int j = runStart; j < i; j++) { fA[nf] = anchorsA[j]; fB[nf] = anchorsB[j]; nf++; }
-          }
-          runStart = i;
-          runLines = 1;
-        }
+      }
+      if (prevA >= 0 && runLines >= CERT_MIN_RUN) {
+        nf += runAnchors;
+        fA[nRuns] = runStartA;
+        fB[nRuns] = runStartB;
+        runEndA[nRuns] = prevA;
+        nRuns++;
       }
     }
     if (nf < 20) {
       rc = edit_runs_exact(A, a0, a1, B, b0, b1, out, sc);
       goto done;
     }
+    /* Each certified run span in A equals its B span, so emit one KEEP
+     * per run and solve only the gaps between runs. */
     rc = 0;
     int pa = a0, pb = b0;
-    for (int i = 0; i < nf && rc == 0; i++) {
+    for (int i = 0; i < nRuns && rc == 0; i++) {
       rc = append_gap_runs(out, A, pa, fA[i], B, pb, fB[i], sc);
-      if (rc == 0) rc = runs_push(out, KIND_KEEP, 1);
-      pa = fA[i] + 1;
-      pb = fB[i] + 1;
+      if (rc == 0) rc = runs_push(out, KIND_KEEP, runEndA[i] - fA[i] + 1);
+      pa = runEndA[i] + 1;
+      pb = fB[i] + (runEndA[i] - fA[i] + 1);
     }
     if (rc == 0) rc = append_gap_runs(out, A, pa, a1, B, pb, b1, sc);
   }
@@ -855,13 +907,11 @@ static int diff_patch_lines(Lines *a, Lines *b, size_t oldLen, size_t newLen, Bu
 
   int n = a->len, m = b->len;
   int idCount = 0;
-  if (assign_ids(a, b, &idCount) != 0) goto done;
   if (scratch_ensure_i32(&scratch.idA, &scratch.idACap, n > 0 ? n : 1) != 0) goto done;
   if (scratch_ensure_i32(&scratch.idB, &scratch.idBCap, m > 0 ? m : 1) != 0) goto done;
   A = scratch.idA;
   B = scratch.idB;
-  for (int i = 0; i < n; i++) A[i] = a->v[i].id;
-  for (int i = 0; i < m; i++) B[i] = b->v[i].id;
+  if (assign_ids(a, b, A, B, &idCount) != 0) goto done;
 
   int prefix = 0;
   while (prefix < n && prefix < m && A[prefix] == B[prefix]) prefix++;
