@@ -467,7 +467,8 @@ static int edit_runs_exact(const int32_t *A, int a0, int a1, const int32_t *B, i
     sc->Vcap = 2 * maxD + 3;
   }
   int32_t *V = sc->V;
-  memset(V, -1, sizeof(int32_t) * (size_t)(2 * maxD + 3));
+  /* No full memset: each d iteration writes its whole band, and the two
+   * edge sentinels read by the next iteration are set explicitly. */
   if (sc->traceOffCap < maxD + 2) {
     int *no = (int *)realloc(sc->traceOff, sizeof(int) * (size_t)(maxD + 2));
     if (!no) return -1;
@@ -505,6 +506,8 @@ static int edit_runs_exact(const int32_t *A, int a0, int a1, const int32_t *B, i
       foundD = 0;
     } else {
       for (int d = 1; d <= maxD && foundD < 0; d++) {
+        V[offset - d - 1] = -1;
+        V[offset + d + 1] = -1;
         for (int idx = offset - d, k = -d; k <= d; k += 2, idx += 2) {
           int32_t fromDel = V[idx - 1];
           int32_t fromIns = V[idx + 1];
@@ -608,6 +611,8 @@ static int edit_runs_small(const int32_t *A, int a0, int a1, const int32_t *B, i
       foundD = 0;
     } else {
       for (int d = 1; d <= maxD && foundD < 0; d++) {
+        V[offset - d - 1] = -1;
+        V[offset + d + 1] = -1;
         for (int idx = offset - d, k = -d; k <= d; k += 2, idx += 2) {
           int32_t fromDel = V[idx - 1];
           int32_t fromIns = V[idx + 1];
@@ -1333,7 +1338,7 @@ static int parse_string_span(Parser *ps, const char **spanPtr, size_t *spanLen, 
  * span for the fallback path. Sets *fallback when any escape other than
  * \n, \r, \t appears (recorded lines are then discarded by the caller).
  * Reuses out->v allocation across calls (len reset, cap kept). */
-static int tokenize_json_string(Parser *ps, Lines *out, int *fallback, const char **spanPtr, size_t *spanLen) {
+static int tokenize_json_string_avx2(Parser *ps, Lines *out, int *fallback, const char **spanPtr, size_t *spanLen) {
   skip_ws(ps);
   if (ps->p >= ps->end || *ps->p != '"') return -1;
   ps->p++;
@@ -1430,6 +1435,113 @@ static int tokenize_json_string(Parser *ps, Lines *out, int *fallback, const cha
     }
     ps->p++;
   }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static int tokenize_json_string_512(Parser *ps, Lines *out, int *fallback, const char **spanPtr, size_t *spanLen) {
+  skip_ws(ps);
+  if (ps->p >= ps->end || *ps->p != '"') return -1;
+  ps->p++;
+  const char *start = ps->p;
+  const char *lineStart = start;
+  *fallback = 0;
+  if (!out->v) {
+    int cap = 32768;
+    Line *nv = (Line *)malloc(sizeof(Line) * (size_t)cap);
+    if (!nv) return -1;
+    out->v = nv;
+    out->cap = cap;
+  }
+  out->len = 0;
+  const __m512i vq = _mm512_set1_epi8('"');
+  const __m512i vb = _mm512_set1_epi8('\\');
+  while (ps->end - ps->p >= 64) {
+    __m512i chunk = _mm512_loadu_si512((const void *)ps->p);
+    uint64_t mask = (uint64_t)(_mm512_cmpeq_epi8_mask(chunk, vq) | _mm512_cmpeq_epi8_mask(chunk, vb));
+    int restart = 0;
+    while (mask) {
+      int bit = __builtin_ctzll(mask);
+      const char *pos = ps->p + bit;
+      mask &= mask - 1;
+      if (*pos == '"') {
+        if (!*fallback && lineStart < pos) {
+          if (lines_push(out, lineStart, (uint32_t)(pos - lineStart)) != 0) return -1;
+        }
+        *spanPtr = start;
+        *spanLen = (size_t)(pos - start);
+        ps->p = pos + 1;
+        return 0;
+      }
+      if (pos + 1 >= ps->end) return -1;
+      char e = pos[1];
+      if (e == 'n') {
+        if (!*fallback) {
+          if (lines_push(out, lineStart, (uint32_t)(pos + 2 - lineStart)) != 0) return -1;
+          lineStart = pos + 2;
+        }
+        continue;
+      }
+      if (e == 'r' || e == 't') continue;
+      if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'u') return -1;
+      *fallback = 1;
+      if (bit == 63) {
+        ps->p = pos + 2;
+        if (e == 'u') {
+          if (ps->end - ps->p < 4) return -1;
+          ps->p += 4;
+        }
+        restart = 1;
+        break;
+      }
+      mask &= ~(1ULL << (bit + 1));
+      if (e == 'u') {
+        if (ps->end - (pos + 2) < 4) return -1;
+      }
+    }
+    if (!restart) ps->p += 64;
+  }
+  for (;;) {
+    if (ps->p >= ps->end) return -1;
+    char c = *ps->p;
+    if (c == '"') {
+      if (!*fallback && lineStart < ps->p) {
+        if (lines_push(out, lineStart, (uint32_t)(ps->p - lineStart)) != 0) return -1;
+      }
+      *spanPtr = start;
+      *spanLen = (size_t)(ps->p - start);
+      ps->p++;
+      return 0;
+    }
+    if (c == '\\') {
+      if (ps->p + 1 >= ps->end) return -1;
+      char e = ps->p[1];
+      if (e == 'n') {
+        if (!*fallback) {
+          if (lines_push(out, lineStart, (uint32_t)(ps->p + 2 - lineStart)) != 0) return -1;
+          lineStart = ps->p + 2;
+        }
+        ps->p += 2;
+        continue;
+      }
+      if (e == 'r' || e == 't') { ps->p += 2; continue; }
+      if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'u') return -1;
+      *fallback = 1;
+      ps->p += 2;
+      if (e == 'u') {
+        if (ps->end - ps->p < 4) return -1;
+        ps->p += 4;
+      }
+      continue;
+    }
+    ps->p++;
+  }
+}
+
+static int tokenize_json_string(Parser *ps, Lines *out, int *fallback, const char **spanPtr, size_t *spanLen) {
+  static int has512 = -1;
+  if (has512 < 0) has512 = __builtin_cpu_supports("avx512bw") ? 1 : 0;
+  if (has512) return tokenize_json_string_512(ps, out, fallback, spanPtr, spanLen);
+  return tokenize_json_string_avx2(ps, out, fallback, spanPtr, spanLen);
 }
 
 /* Unescape a raw string content span into out (reset by caller). */
